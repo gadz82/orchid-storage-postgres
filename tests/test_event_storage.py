@@ -197,6 +197,25 @@ class TestTriggerStore:
 # ── Helpers ──────────────────────────────────────────────────
 
 
+def _run_row(spec_dict: dict) -> dict:
+    """Build a job_runs row dict with the spec crossing the JSON boundary."""
+    return {
+        "run_id": uuid.uuid4(),
+        "spec": json.loads(json.dumps(spec_dict)),
+        "attempt_number": 1,
+        "status": JobStatus.PENDING.value,
+        "queued_at": _dt.datetime.now(tz=_dt.UTC),
+        "started_at": None,
+        "finished_at": None,
+        "result": None,
+        "error": None,
+        "next_retry_at": None,
+        "metadata": {},
+        "visibility": "tenant",
+        "visibility_user_id": None,
+    }
+
+
 class TestMaybeLoadJsonb:
     def test_none(self):
         assert _maybe_load_jsonb(None) is None
@@ -301,6 +320,26 @@ class TestRowMappers:
         assert payload["persist_graph"] is True
         assert payload["proactive_chat"] is True
 
+    def test_jobspec_to_dict_includes_coding_fields(self):
+        spec = JobSpec(
+            trigger_id="t-code",
+            signal_id=uuid.uuid4(),
+            agent_name="",
+            prompt="",
+            identity_claim={"mode": "service_account", "name": "coding-bot"},
+            correlation_id="corr",
+            parallelism_key="sa:t-1:coding-bot",
+            target="coding",
+            coding_input={"repo": "orchid-workspace"},
+            coding_run_id="coding-run-123",
+        )
+
+        payload = _jobspec_to_dict(spec)
+
+        assert payload["target"] == "coding"
+        assert payload["coding_input"] == {"repo": "orchid-workspace"}
+        assert payload["coding_run_id"] == "coding-run-123"
+
     def test_jobspec_round_trip_keeps_every_field(self):
         now = _dt.datetime.now(tz=_dt.UTC)
         spec = JobSpec(
@@ -346,6 +385,74 @@ class TestRowMappers:
         assert run.spec.proactive_chat is True
         assert run.spec.chat_binding == {"chat_id": "C-1", "on_failure": "silent"}
 
+    def test_jobspec_coding_round_trip_keeps_coding_fields(self):
+        coding_input = {
+            "repo": "orchid-workspace",
+            "task": "fix the failing serializer test",
+            "options": {"depth": 2, "labels": ["storage", "coding"]},
+        }
+        spec = JobSpec(
+            trigger_id="t-code",
+            signal_id=uuid.uuid4(),
+            agent_name="",
+            prompt="",
+            identity_claim={"mode": "service_account", "name": "coding-bot"},
+            correlation_id="corr",
+            parallelism_key="sa:t-1:coding-bot",
+            target="coding",
+            coding_input=coding_input,
+            coding_run_id="coding-run-123",
+        )
+
+        run = _row_to_run(_run_row(_jobspec_to_dict(spec)))
+
+        assert run.spec.target == "coding"
+        assert run.spec.coding_input == coding_input
+        assert run.spec.coding_run_id == "coding-run-123"
+
+    def test_jobspec_coding_none_fields_round_trip(self):
+        spec = JobSpec(
+            trigger_id="t-code-empty",
+            signal_id=uuid.uuid4(),
+            agent_name="",
+            prompt="",
+            identity_claim={"mode": "service_account", "name": "coding-bot"},
+            correlation_id="corr",
+            parallelism_key="sa:t-1:coding-bot",
+            target="coding",
+            coding_input=None,
+            coding_run_id=None,
+        )
+
+        run = _row_to_run(_run_row(_jobspec_to_dict(spec)))
+
+        assert run.spec.target == "coding"
+        assert run.spec.coding_input is None
+        assert run.spec.coding_run_id is None
+
+    def test_row_to_run_preserves_coding_target_and_nested_input(self):
+        nested_input = {"nested": {"list": [1, 2, 3], "flag": False}}
+        spec = JobSpec(
+            trigger_id="t-code-exact",
+            signal_id=uuid.uuid4(),
+            agent_name="",
+            prompt="",
+            identity_claim={"mode": "service_account", "name": "coding-bot"},
+            correlation_id="corr",
+            parallelism_key="sa:t-1:coding-bot",
+            target="coding",
+            coding_input=nested_input,
+            coding_run_id="coding-run-456",
+        )
+
+        run = _row_to_run(_run_row(_jobspec_to_dict(spec)))
+
+        assert run.spec.target == "coding"
+        assert run.spec.pipeline_name is None
+        assert run.spec.pipeline_input is None
+        assert run.spec.coding_input == nested_input
+        assert run.spec.coding_run_id == "coding-run-456"
+
     def test_row_to_run_defaults_new_fields_for_old_rows(self):
         now = _dt.datetime.now(tz=_dt.UTC)
         row = {
@@ -382,6 +489,8 @@ class TestRowMappers:
         assert run.spec.pipeline_input is None
         assert run.spec.persist_graph is False
         assert run.spec.proactive_chat is False
+        assert run.spec.coding_input is None
+        assert run.spec.coding_run_id is None
 
     def test_row_to_run(self):
         now = _dt.datetime.now(tz=_dt.UTC)
